@@ -223,3 +223,5 @@ __marimo__/
 data/
 state.json
 messages.json
+decisions.md
+test/
