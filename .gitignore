@@ -220,4 +220,8 @@ __marimo__/
 .streamlit/secrets.toml
 
 
-'data/'
+data/
+state.json
+messages.json
+decisions.md
+test/
