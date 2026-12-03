@@ -24,14 +24,20 @@ PROCESSED_DATA_DIR = DATA_DIR / "processed"
 part_path = RAW_DATA_DIR / "messages.part"
 
 
-url = "wss://jetstream2.us-east.bsky.network/subscribe?wantedCollections=app.bsky.feed.post"
+base_url = "wss://jetstream2.us-east.bsky.network/subscribe?wantedCollections=app.bsky.feed.post"
 STATE = DATA_DIR / "state.json"  # State file to store the last timestamp
 TEMP_STATE = DATA_DIR / "state.json.tmp"  # Temporary state file for atomic write
-rotation_time = 10
+rotation_time = 100
+rewind_amount = 5000000
 
 
 async def main():
-    timestamp = get_last_timestamp()
+    saved_cursor = get_last_timestamp()
+
+    if isinstance(saved_cursor, int):
+        url = base_url + "&cursor=" + f"{saved_cursor - rewind_amount}"
+    else:
+        url = base_url
 
     async with connect(url) as websocket:
         logger.info("connected to %s.", url)
@@ -57,18 +63,18 @@ async def main():
                 f.flush()
                 os.fsync(f.fileno())
 
-            timestamp = resolve_timestamp(last5)
-            if timestamp is not None:
-                os.replace(part_path, RAW_DATA_DIR / f"messages{timestamp}.jsonl")
+            new_cursor = resolve_timestamp(last5)
+            if new_cursor is not None:
+                os.replace(part_path, RAW_DATA_DIR / f"messages{new_cursor}.jsonl")
                 logger.info("rotation compleat.")
-                save_last_timestamp(timestamp)
+                save_last_timestamp(new_cursor)
             else:
-                os.remove(part_path)
                 logger.error(
                     "DROPPED WINDOW: no valid timestamp in last 5 frames (frames=%s, sample=%.100s)",
                     frame_count,
                     last5[-1],
                 )
+                os.remove(part_path)
 
 
 def get_last_timestamp():
@@ -83,6 +89,8 @@ def get_last_timestamp():
 def save_last_timestamp(timestamp):
     with open(TEMP_STATE, "w") as temp_file:
         json.dump({"last_timestamp": timestamp}, temp_file)
+        temp_file.flush()
+        os.fsync(temp_file.fileno())
     os.replace(TEMP_STATE, STATE)  # Atomic write to avoid corruption
 
 
