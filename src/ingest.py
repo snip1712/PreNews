@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import time
+from collections import deque
 from pathlib import Path
 
 from websockets.asyncio.client import connect
@@ -26,15 +27,18 @@ part_path = RAW_DATA_DIR / "messages.part"
 url = "wss://jetstream2.us-east.bsky.network/subscribe?wantedCollections=app.bsky.feed.post"
 STATE = DATA_DIR / "state.json"  # State file to store the last timestamp
 TEMP_STATE = DATA_DIR / "state.json.tmp"  # Temporary state file for atomic write
-rotation_time = 100
+rotation_time = 10
 
 
 async def main():
     timestamp = get_last_timestamp()
+
     async with connect(url) as websocket:
         logger.info("connected to %s.", url)
 
         while True:
+            frame_count = 0
+            last5 = deque(maxlen=5)
             with open(part_path, "w", encoding="utf-8") as f:  # noqa: ASYNC230
                 start = time.monotonic()
                 logger.info("starting to write.")
@@ -45,17 +49,26 @@ async def main():
                             message = message.decode("utf-8")
 
                         f.write(message + "\n")
-                        timestamp = json.loads(message).get(
-                            "time_us", timestamp
-                        )  # Update timestamp if present
-
+                        last5.append(message)
+                        frame_count += 1
                 except ConnectionClosed as e:
                     logger.warning("Connection closed with error: %s.", e)
                     raise
+                f.flush()
+                os.fsync(f.fileno())
 
-            os.replace(part_path, RAW_DATA_DIR / f"messages{timestamp}.jsonl")
-            logger.info("rotation compleat.")
-            save_last_timestamp(timestamp)
+            timestamp = resolve_timestamp(last5)
+            if timestamp is not None:
+                os.replace(part_path, RAW_DATA_DIR / f"messages{timestamp}.jsonl")
+                logger.info("rotation compleat.")
+                save_last_timestamp(timestamp)
+            else:
+                os.remove(part_path)
+                logger.error(
+                    "DROPPED WINDOW: no valid timestamp in last 5 frames (frames=%s, sample=%.100s)",
+                    frame_count,
+                    last5[-1],
+                )
 
 
 def get_last_timestamp():
@@ -76,6 +89,19 @@ def save_last_timestamp(timestamp):
 def file_setup():
     RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
     PROCESSED_DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def resolve_timestamp(frames: deque[str]) -> int | None:
+    timestamp = None
+    for frame in reversed(frames):
+        try:
+            time_cursor = json.loads(frame).get("time_us")
+            if isinstance(time_cursor, int):
+                timestamp = time_cursor
+                break
+        except (json.JSONDecodeError, AttributeError) as e:
+            logger.warning("Skipping bad frame (%s): %.100s", type(e).__name__, frame)
+    return timestamp
 
 
 if __name__ == "__main__":
